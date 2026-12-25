@@ -18,6 +18,8 @@ button{background:var(--ac);color:#fff;border:0;margin-top:18px;font-weight:600}
 #imp{font-size:42px;text-align:right;font-variant-numeric:tabular-nums}
 #msg{position:sticky;bottom:0;background:var(--bg);padding:14px 0}
 h2{font-size:18px;margin-top:28px}
+summary{margin-top:28px;font-weight:600}
+#tabla h3{font-size:16px}#tabla p{display:flex;justify-content:space-between;margin:6px 0;font-variant-numeric:tabular-nums}
 a{color:var(--ac)}
 </style>
 </head>
@@ -41,6 +43,7 @@ a{color:var(--ac)}
   <button id="descartar" hidden>Descartar esta previsión</button>
   <button id="nuevo" hidden>Cancelar y apuntar uno nuevo</button>
   <h2>Previsiones pendientes</h2><div id="pend"></div>
+  <details id="saldos"><summary>Consultar saldos</summary><div id="tabla"></div></details>
   <label for="file">Archivo inicial (solo para la primera versión)</label><input id="file">
 </div>
 <div id="msg" role="status"></div>
@@ -144,7 +147,7 @@ function pendientes(s,hoja){
   }));
 }
 async function lists(){
-  modo(null);
+  modo(null);$('saldos').open=false;
   const h=$('hoja').value;
   $('med').replaceChildren(...MEDIOS[h].map(m=>new Option(m)));
   try{
@@ -234,6 +237,44 @@ async function guardar(borrar){
 $('guardar').onclick=()=>guardar(false);
 $('descartar').onclick=()=>{guardar(true)};
 $('nuevo').onclick=()=>{modo(null);$('imp').value=$('con').value='';say('')};
+
+const eur=n=>n.toLocaleString('es-ES',{style:'currency',currency:'EUR'});
+function bloque(titulo,lineas){
+  const h=document.createElement('h3');h.textContent=titulo;
+  $('tabla').append(h,...lineas.map(([t,n])=>{const p=document.createElement('p');p.append(...[t,eur(n)].map(x=>Object.assign(document.createElement('span'),{textContent:x})));return p}));
+}
+// Mismos cálculos que los cuadros de saldo del Excel
+$('saldos').ontoggle=async()=>{
+  $('tabla').textContent='';
+  if(!$('saldos').open) return;
+  $('tabla').textContent='Calculando…';
+  try{
+    const f=await load(),hasta=new Date().getFullYear()+1,res=[];
+    const suma=(s,medio)=>s.data.filter(r=>s.val(r.c.D)===medio).reduce((t,r)=>t+(+s.val(r.c.E)||0),0);
+    const prevs=s=>s.data.filter(r=>s.val(r.c.G)==='PREVISIÓN').reduce((t,r)=>t+(+s.val(r.c.E)||0),0);
+    let ef,tar,ban,pend=0;
+    for(let a=2026;a<=hasta;a++){
+      let s;try{s=await sheet(f,'GASTOS ROBERTO '+a)}catch(e){continue}
+      if(a===2026){
+        const base=col=>{const c=s.rows.find(r=>r.n===24)?.c[col];return parseFloat(c&&all(c,'f')[0]?.textContent)||0};
+        ef=base('I');tar=base('K');ban=base('M');
+      }
+      ef+=suma(s,'EFECTIVO');tar+=suma(s,'TARJETA');ban+=suma(s,'BANCO');pend+=prevs(s);
+      res.push([`Mis saldos ${a}`,[['Efectivo',ef],['Tarjeta',tar],['Banco',ban],['Total disponible',ef+tar+ban],['Previsiones incluidas',pend]]]);
+    }
+    // Comunes: cada año arrastra los anteriores, como el Excel
+    let b=0,he=0,ro=0,rv=0,pc=0;
+    for(let a=2026;a<=hasta;a++){
+      let s;try{s=await sheet(f,'GASTOS COMUNES '+a)}catch(e){continue}
+      // La fila de arrastre no se suma: el acumulado ya la incluye
+      if(a>2026) s={...s,data:s.data.filter(r=>s.val(r.c.C)!=='IMPORTE INICIAL')};
+      b+=suma(s,'BANCO');he+=suma(s,'HELENA');ro+=suma(s,'ROBERTO');rv+=suma(s,'RESERVA');pc+=prevs(s);
+      res.push([`Comunes ${a}`,[['Disponible en banco',b],['Pagado por Helena',he],['Pagado por Roberto',ro],['Reserva',rv],['Total disponible',b+rv],['Previsiones incluidas',pc]]]);
+    }
+    $('tabla').textContent='';
+    res.forEach(r=>bloque(...r));
+  }catch(e){$('tabla').textContent=e.message}
+};
 
 function start(){
   $('login').hidden=true;$('app').hidden=false;
