@@ -156,7 +156,7 @@ async function lists(){
     $('cons').replaceChildren(...uniq('C').map(t=>new Option(t)));
     $('pend').replaceChildren();
     const y=new Date().getFullYear();
-    for(const a of [y,y+1]){
+    for(let a=2026;a<=y+1;a++){
       const nombre=`GASTOS ${h} ${a}`;
       try{pendientes(await sheet(f,nombre),nombre)}catch(e){}
     }
@@ -183,14 +183,26 @@ async function guardar(borrar){
   if(!(n>0)||!con||!fecha){say('Pon importe, concepto y fecha');return}
   $('guardar').disabled=true;say('Guardando…');
   try{
-    const f=await load(),s=await sheet(f,edit?edit.hoja:`GASTOS ${$('hoja').value} ${fecha.slice(0,4)}`);
-    if(edit&&!borrar&&!edit.hoja.endsWith(fecha.slice(0,4))) throw Error('La fecha debe ser del año '+edit.hoja.slice(-4));
+    const f=await load();
+    let s=await sheet(f,edit?edit.hoja:`GASTOS ${$('hoja').value} ${fecha.slice(0,4)}`);
+    const out=x=>new XMLSerializer().serializeToString(x);
+    const vaciar=r=>{for(const k of 'ABCDEG'){const c=r.c[k];if(c){c.replaceChildren();c.removeAttribute('t')}}};
     let prev=s.data.at(-1),num=(prev?prev.n:s.head.n)+1;
     if(edit) num=edit.n;
-    const row=s.rows.find(r=>r.n===num);
+    let row=s.rows.find(r=>r.n===num);
     if(edit){
       if(!row||s.val(row.c.C)!==edit.con||+s.val(row.c.E)!==edit.imp||s.val(row.c.G)!=='PREVISIÓN') throw Error('Esa previsión ha cambiado. Cierra y abre la app');
       prev=row;
+      // Si se paga en otro año, la línea pasa a la pestaña de ese año
+      const destino=edit.hoja.slice(0,-4)+fecha.slice(0,4);
+      if(!borrar&&destino!==edit.hoja){
+        const d=await sheet(f,destino);
+        prev=d.data.at(-1);num=(prev?prev.n:d.head.n)+1;
+        const nueva=d.rows.find(r=>r.n===num);
+        if(!nueva) throw Error('No quedan filas preparadas en la pestaña');
+        vaciar(row);f.z.file(s.p,out(s.doc));
+        s=d;row=nueva;
+      }
     }
     if(!row) throw Error('No quedan filas preparadas en la pestaña');
     put(s,row,prev,'A',Date.parse(fecha)/86400000+25569);
@@ -199,9 +211,8 @@ async function guardar(borrar){
     put(s,row,prev,'D',$('med').value,true);
     put(s,row,prev,'E',n*$('mov').value);
     put(s,row,prev,'G',$('est').value,true);
-    if(borrar) for(const k of 'ABCDEG'){const c=row.c[k];if(c){c.replaceChildren();c.removeAttribute('t')}}
+    if(borrar) vaciar(row);
     let aviso=num>1023?' Ojo: has pasado la fila 1023 y ya no suma en los resúmenes.':'';
-    const out=x=>new XMLSerializer().serializeToString(x);
     f.z.file(s.p,out(s.doc));
     let calc=all(s.wb,'calcPr')[0];
     if(calc){calc.setAttribute('fullCalcOnLoad','1');f.z.file('xl/workbook.xml',out(s.wb))}
