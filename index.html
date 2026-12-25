@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Gastos">
+<title>Gastos</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#eef3f0;--fg:#14261f;--card:#fff;--ac:#17694b;--ln:#c4d3cc}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1a16;--fg:#e8f1ed;--card:#192a23;--ac:#3fa57d;--ln:#33493f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px -apple-system,sans-serif;padding:calc(env(safe-area-inset-top) + 16px) 16px 40px;max-width:480px;margin:auto}
+label{display:block;margin:12px 0 4px}
+input,select,button{width:100%;font:inherit;padding:12px;border-radius:10px;border:1px solid var(--ln);background:var(--card);color:var(--fg)}
+button{background:var(--ac);color:#fff;border:0;margin-top:18px;font-weight:600}
+#imp{font-size:42px;text-align:right;font-variant-numeric:tabular-nums}
+#msg{margin-top:14px}
+a{color:var(--ac)}
+</style>
+</head>
+<body>
+<div id="login">
+  <p>Conecta tu Dropbox para empezar.</p>
+  <button id="abrir">1. Abrir Dropbox y copiar el código</button>
+  <label for="code">2. Pega aquí el código</label><input id="code" autocapitalize="off" autocorrect="off">
+  <button id="conectar">Conectar</button>
+</div>
+<div id="app" hidden>
+  <label for="imp">Importe (€)</label><input id="imp" inputmode="decimal" placeholder="0,00">
+  <label for="hoja">Cuenta</label><select id="hoja"><option value="ROBERTO">Mis gastos</option><option value="COMUNES">Gastos comunes</option></select>
+  <label for="mov">Movimiento</label><select id="mov"><option value="-1">Gasto</option><option value="1">Ingreso</option></select>
+  <label for="tipo">Tipo</label><select id="tipo"></select>
+  <label for="con">Concepto</label><input id="con" list="cons" autocapitalize="characters"><datalist id="cons"></datalist>
+  <label for="med">Medio</label><select id="med"></select>
+  <label for="fecha">Fecha</label><input id="fecha" type="date">
+  <button id="guardar">Guardar en el Excel</button>
+  <label for="file">Archivo de Dropbox</label><input id="file">
+</div>
+<div id="msg" role="status"></div>
+<script>
+const KEY='w2xrnxpmfaizo8f';
+const MEDIOS={ROBERTO:['TARJETA','EFECTIVO','BANCO'],COMUNES:['BANCO','ROBERTO','HELENA','RESERVA']};
+const $=id=>document.getElementById(id);
+const say=t=>$('msg').textContent=t;
+const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+const b64=a=>btoa(String.fromCharCode(...a)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+let access;
+
+$('abrir').onclick=async()=>{
+  const ver=b64(crypto.getRandomValues(new Uint8Array(48)));
+  store.set('ver',ver);
+  const ch=b64(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(ver))));
+  location.href=`https://www.dropbox.com/oauth2/authorize?client_id=${KEY}&response_type=code&token_access_type=offline&code_challenge=${ch}&code_challenge_method=S256`;
+};
+async function token(params){
+  const r=await fetch('https://api.dropboxapi.com/oauth2/token',{method:'POST',body:new URLSearchParams({client_id:KEY,...params})});
+  const j=await r.json();
+  if(!r.ok) throw Error(j.error_description||'Dropbox no ha aceptado la conexión');
+  access=j.access_token;
+  if(j.refresh_token) store.set('rt',j.refresh_token);
+}
+$('conectar').onclick=async()=>{
+  try{await token({grant_type:'authorization_code',code:$('code').value.trim(),code_verifier:store.get('ver')});start()}
+  catch(e){say(e.message)}
+};
+const arg=o=>JSON.stringify(o).replace(/[\u007f-\uffff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+async function dbx(ep,a,body){
+  if(!access) await token({grant_type:'refresh_token',refresh_token:store.get('rt')});
+  const h={Authorization:'Bearer '+access,'Dropbox-API-Arg':arg(a)};
+  if(body) h['Content-Type']='application/octet-stream';
+  const r=await fetch('https://content.dropboxapi.com/2/files/'+ep,{method:'POST',headers:h,body});
+  if(!r.ok){const t=await r.text();throw Error(t.includes('not_found')?'No encuentro el archivo en la carpeta de la app':t.includes('conflict')?'El Excel ha cambiado mientras guardaba. Vuelve a pulsar Guardar':'Error de Dropbox: '+t.slice(0,150))}
+  return r;
+}
+const path=()=>'/'+$('file').value.trim();
+const xml=async(z,p)=>new DOMParser().parseFromString(await z.file(p).async('string'),'application/xml');
+const all=(d,t)=>[...d.getElementsByTagName(t)];
+
+async function load(){
+  const r=await dbx('download',{path:path()});
+  const rev=JSON.parse(r.headers.get('dropbox-api-result')).rev;
+  const z=await JSZip.loadAsync(await r.arrayBuffer());
+  const ss=z.file('xl/sharedStrings.xml')?all(await xml(z,'xl/sharedStrings.xml'),'si').map(s=>all(s,'t').map(t=>t.textContent).join('')):[];
+  return {z,rev,ss};
+}
+async function sheet({z,ss},name){
+  const wb=await xml(z,'xl/workbook.xml'),rels=await xml(z,'xl/_rels/workbook.xml.rels');
+  const s=all(wb,'sheet').find(s=>s.getAttribute('name')===name);
+  if(!s) throw Error('No existe la pestaña '+name);
+  const t=all(rels,'Relationship').find(x=>x.getAttribute('Id')===s.getAttribute('r:id')).getAttribute('Target');
+  const p=t.startsWith('/')?t.slice(1):'xl/'+t;
+  const doc=await xml(z,p);
+  const val=c=>{if(!c)return '';if(c.getAttribute('t')==='inlineStr')return c.textContent;const v=all(c,'v')[0];if(!v)return all(c,'f').length?'=':'';return c.getAttribute('t')==='s'?ss[+v.textContent]:v.textContent};
+  const rows=all(doc,'row').map(el=>{const c={};all(el,'c').forEach(x=>c[x.getAttribute('r').replace(/\d/g,'')]=x);return{el,n:+el.getAttribute('r'),c}});
+  const head=rows.find(r=>val(r.c.A)==='FECHA');
+  if(!head) throw Error('No encuentro la cabecera FECHA');
+  const data=rows.filter(r=>r.n>head.n&&val(r.c.E)!=='');
+  return {doc,p,rows,head,data,val,wb};
+}
+
+async function lists(){
+  const h=$('hoja').value;
+  $('med').replaceChildren(...MEDIOS[h].map(m=>new Option(m)));
+  try{
+    say('Leyendo el Excel…');
+    const f=await load(),s=await sheet(f,`GASTOS ${h} ${$('fecha').value.slice(0,4)}`);
+    const uniq=k=>[...new Set(s.data.map(r=>s.val(r.c[k])).filter(x=>x&&x!=='='))].sort();
+    const summary=s.rows.filter(r=>r.n>3&&r.n<s.head.n-3).map(r=>s.val(r.c.A)).filter(x=>x&&!/TOTAL|AHORRO/.test(x));
+    $('tipo').replaceChildren(...[...new Set([...summary,...uniq('B')])].filter(x=>x!=='IMPORTE INICIAL').map(t=>new Option(t)));
+    $('cons').replaceChildren(...uniq('C').map(t=>new Option(t)));
+    say('');
+  }catch(e){say(e.message)}
+}
+
+function put(s,row,prev,col,value,text){
+  const d=s.doc,ns=d.documentElement.namespaceURI;
+  const c=d.createElementNS(ns,'c');
+  c.setAttribute('r',col+row.n);
+  const style=(prev&&prev.c[col]||row.c[col])?.getAttribute('s');
+  if(style) c.setAttribute('s',style);
+  const v=d.createElementNS(ns,text?'t':'v');v.textContent=value;
+  if(text){c.setAttribute('t','inlineStr');const is=d.createElementNS(ns,'is');is.appendChild(v);c.appendChild(is)}else c.appendChild(v);
+  if(row.c[col]) row.el.replaceChild(c,row.c[col]);
+  else row.el.insertBefore(c,[...row.el.children].find(x=>{const l=x.getAttribute('r').replace(/\d/g,'');return l.length>1||l>col})||null);
+  row.c[col]=c;
+}
+
+$('guardar').onclick=async()=>{
+  const n=parseFloat($('imp').value.replace(',','.'));
+  const con=$('con').value.trim().toUpperCase(),fecha=$('fecha').value;
+  if(!(n>0)||!con||!fecha){say('Pon importe, concepto y fecha');return}
+  $('guardar').disabled=true;say('Guardando…');
+  try{
+    const f=await load(),s=await sheet(f,`GASTOS ${$('hoja').value} ${fecha.slice(0,4)}`);
+    const prev=s.data.at(-1),num=(prev?prev.n:s.head.n)+1;
+    const row=s.rows.find(r=>r.n===num);
+    if(!row) throw Error('No quedan filas preparadas en la pestaña');
+    put(s,row,prev,'A',Date.parse(fecha)/86400000+25569);
+    put(s,row,prev,'B',$('tipo').value,true);
+    put(s,row,prev,'C',con,true);
+    put(s,row,prev,'D',$('med').value,true);
+    put(s,row,prev,'E',n*$('mov').value);
+    const out=x=>new XMLSerializer().serializeToString(x);
+    f.z.file(s.p,out(s.doc));
+    let calc=all(s.wb,'calcPr')[0];
+    if(calc){calc.setAttribute('fullCalcOnLoad','1');f.z.file('xl/workbook.xml',out(s.wb))}
+    const body=await f.z.generateAsync({type:'blob',compression:'DEFLATE'});
+    await dbx('upload',{path:path(),mode:{'.tag':'update',update:f.rev},strict_conflict:true},body);
+    const ends=all(s.doc,'f').flatMap(x=>[...x.textContent.matchAll(/\$B\$\d+:\$B\$(\d+)/g)].map(m=>+m[1]));
+    say(`Guardado en la fila ${num}.`+(num>Math.max(...ends)?' Ojo: esa fila queda fuera de los resúmenes mensuales; amplía el rango del mes.':''));
+    $('imp').value=$('con').value='';
+  }catch(e){say(e.message)}
+  $('guardar').disabled=false;
+};
+
+function start(){
+  $('login').hidden=true;$('app').hidden=false;
+  lists();
+}
+const now=new Date();
+$('fecha').value=new Date(now-now.getTimezoneOffset()*6e4).toISOString().slice(0,10);
+$('file').value=store.get('file')||'Prueba.xlsx';
+$('file').onchange=()=>{store.set('file',$('file').value);lists()};
+$('hoja').onchange=$('fecha').onchange=lists;
+if(store.get('rt')) start();
+</script>
+</body>
+</html>
