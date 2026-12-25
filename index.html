@@ -16,7 +16,8 @@ label{display:block;margin:12px 0 4px}
 input,select,button{width:100%;font:inherit;padding:12px;border-radius:10px;border:1px solid var(--ln);background:var(--card);color:var(--fg)}
 button{background:var(--ac);color:#fff;border:0;margin-top:18px;font-weight:600}
 #imp{font-size:42px;text-align:right;font-variant-numeric:tabular-nums}
-#msg{margin-top:14px}
+#msg{position:sticky;bottom:0;background:var(--bg);padding:14px 0}
+h2{font-size:18px;margin-top:28px}
 a{color:var(--ac)}
 </style>
 </head>
@@ -31,12 +32,16 @@ a{color:var(--ac)}
   <label for="imp">Importe (€)</label><input id="imp" inputmode="decimal" placeholder="0,00">
   <label for="hoja">Cuenta</label><select id="hoja"><option value="ROBERTO">Mis gastos</option><option value="COMUNES">Gastos comunes</option></select>
   <label for="mov">Movimiento</label><select id="mov"><option value="-1">Gasto</option><option value="1">Ingreso</option></select>
+  <label for="est">Estado</label><select id="est"><option value="">Gasto consumado</option><option value="PREVISIÓN">Previsión</option></select>
   <label for="tipo">Tipo</label><select id="tipo"></select>
   <label for="con">Concepto</label><input id="con" list="cons" autocapitalize="characters"><datalist id="cons"></datalist>
   <label for="med">Medio</label><select id="med"></select>
   <label for="fecha">Fecha</label><input id="fecha" type="date">
   <button id="guardar">Guardar en el Excel</button>
-  <label for="file">Archivo de Dropbox</label><input id="file">
+  <button id="descartar" hidden>Descartar esta previsión</button>
+  <button id="nuevo" hidden>Cancelar y apuntar uno nuevo</button>
+  <h2>Previsiones pendientes</h2><div id="pend"></div>
+  <label for="file">Archivo inicial (solo para la primera versión)</label><input id="file">
 </div>
 <div id="msg" role="status"></div>
 <script>
@@ -46,7 +51,7 @@ const $=id=>document.getElementById(id);
 const say=t=>$('msg').textContent=t;
 const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
 const b64=a=>btoa(String.fromCharCode(...a)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
-let access;
+let access,edit=null;
 
 $('abrir').onclick=async()=>{
   const ver=b64(crypto.getRandomValues(new Uint8Array(48)));
@@ -74,16 +79,34 @@ async function dbx(ep,a,body){
   if(!r.ok){const t=await r.text();throw Error(t.includes('not_found')?'No encuentro el archivo en la carpeta de la app':t.includes('conflict')?'El Excel ha cambiado mientras guardaba. Vuelve a pulsar Guardar':'Error de Dropbox: '+t.slice(0,150))}
   return r;
 }
-const path=()=>'/'+$('file').value.trim();
+const VER=/^\d{8}_\d{6}_GASTOS\.xlsx$/i;
+async function rpc(ep,data,retry=true){
+  if(!access) await token({grant_type:'refresh_token',refresh_token:store.get('rt')});
+  const r=await fetch('https://api.dropboxapi.com/2/files/'+ep,{method:'POST',headers:{Authorization:'Bearer '+access,'Content-Type':'application/json'},body:JSON.stringify(data)});
+  if(r.status===401&&retry){access=null;return rpc(ep,data,false)}
+  if(!r.ok) throw Error('Error de Dropbox: '+(await r.text()).slice(0,150));
+  return r.json();
+}
+// La versión actual es la más reciente; si aún no hay ninguna, el archivo inicial
+async function current(){
+  let j=await rpc('list_folder',{path:''}),e=j.entries;
+  while(j.has_more){j=await rpc('list_folder/continue',{cursor:j.cursor});e=e.concat(j.entries)}
+  const files=e.filter(x=>x['.tag']==='file');
+  const vers=files.filter(x=>VER.test(x.name)).sort((a,b)=>a.name.localeCompare(b.name));
+  const cur=vers.at(-1)||files.find(x=>x.name.toLowerCase()===$('file').value.trim().toLowerCase());
+  if(!cur) throw Error('No encuentro el archivo en la carpeta de la app');
+  return {cur,vers};
+}
+const stamp=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}_GASTOS.xlsx`};
 const xml=async(z,p)=>new DOMParser().parseFromString(await z.file(p).async('string'),'application/xml');
 const all=(d,t)=>[...d.getElementsByTagName(t)];
 
 async function load(){
-  const r=await dbx('download',{path:path()});
-  const rev=JSON.parse(r.headers.get('dropbox-api-result')).rev;
+  const {cur}=await current();
+  const r=await dbx('download',{path:cur.path_lower});
   const z=await JSZip.loadAsync(await r.arrayBuffer());
   const ss=z.file('xl/sharedStrings.xml')?all(await xml(z,'xl/sharedStrings.xml'),'si').map(s=>all(s,'t').map(t=>t.textContent).join('')):[];
-  return {z,rev,ss};
+  return {z,ss,cur};
 }
 async function sheet({z,ss},name){
   const wb=await xml(z,'xl/workbook.xml'),rels=await xml(z,'xl/_rels/workbook.xml.rels');
@@ -100,7 +123,28 @@ async function sheet({z,ss},name){
   return {doc,p,rows,head,data,val,wb};
 }
 
+function modo(e){
+  edit=e;
+  $('descartar').hidden=$('nuevo').hidden=!e;
+  $('guardar').textContent=e?'Confirmar':'Guardar en el Excel';
+}
+function pendientes(s,hoja){
+  $('pend').append(...s.data.filter(r=>s.val(r.c.G)==='PREVISIÓN').map(r=>{
+    const v=k=>s.val(r.c[k]),imp=+v('E'),b=document.createElement('button');
+    const f=new Date((+v('A')-25569)*864e5).toISOString().slice(0,10);
+    b.textContent=`${f.slice(5,7)}/${f.slice(0,4)}  ${v('C')}  ${Math.abs(imp).toFixed(2)} €`;
+    b.onclick=()=>{
+      modo({hoja,n:r.n,con:v('C'),imp});
+      $('imp').value=String(Math.abs(imp)).replace('.',',');$('mov').value=imp<0?'-1':'1';
+      $('tipo').value=v('B');$('con').value=v('C');$('med').value=v('D')||$('med').value;
+      $('est').value='';$('fecha').value=new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
+      scrollTo(0,0);say('Revisa importe, fecha y medio, y pulsa Confirmar');
+    };
+    return b;
+  }));
+}
 async function lists(){
+  modo(null);
   const h=$('hoja').value;
   $('med').replaceChildren(...MEDIOS[h].map(m=>new Option(m)));
   try{
@@ -110,6 +154,12 @@ async function lists(){
     const summary=s.rows.filter(r=>r.n>3&&r.n<s.head.n-3).map(r=>s.val(r.c.A)).filter(x=>x&&!/TOTAL|AHORRO/.test(x));
     $('tipo').replaceChildren(...[...new Set([...summary,...uniq('B')])].filter(x=>x!=='IMPORTE INICIAL').map(t=>new Option(t)));
     $('cons').replaceChildren(...uniq('C').map(t=>new Option(t)));
+    $('pend').replaceChildren();
+    const y=new Date().getFullYear();
+    for(const a of [y,y+1]){
+      const nombre=`GASTOS ${h} ${a}`;
+      try{pendientes(await sheet(f,nombre),nombre)}catch(e){}
+    }
     say('');
   }catch(e){say(e.message)}
 }
@@ -127,33 +177,52 @@ function put(s,row,prev,col,value,text){
   row.c[col]=c;
 }
 
-$('guardar').onclick=async()=>{
+async function guardar(borrar){
   const n=parseFloat($('imp').value.replace(',','.'));
   const con=$('con').value.trim().toUpperCase(),fecha=$('fecha').value;
   if(!(n>0)||!con||!fecha){say('Pon importe, concepto y fecha');return}
   $('guardar').disabled=true;say('Guardando…');
   try{
-    const f=await load(),s=await sheet(f,`GASTOS ${$('hoja').value} ${fecha.slice(0,4)}`);
-    const prev=s.data.at(-1),num=(prev?prev.n:s.head.n)+1;
+    const f=await load(),s=await sheet(f,edit?edit.hoja:`GASTOS ${$('hoja').value} ${fecha.slice(0,4)}`);
+    if(edit&&!borrar&&!edit.hoja.endsWith(fecha.slice(0,4))) throw Error('La fecha debe ser del año '+edit.hoja.slice(-4));
+    let prev=s.data.at(-1),num=(prev?prev.n:s.head.n)+1;
+    if(edit) num=edit.n;
     const row=s.rows.find(r=>r.n===num);
+    if(edit){
+      if(!row||s.val(row.c.C)!==edit.con||+s.val(row.c.E)!==edit.imp||s.val(row.c.G)!=='PREVISIÓN') throw Error('Esa previsión ha cambiado. Cierra y abre la app');
+      prev=row;
+    }
     if(!row) throw Error('No quedan filas preparadas en la pestaña');
     put(s,row,prev,'A',Date.parse(fecha)/86400000+25569);
     put(s,row,prev,'B',$('tipo').value,true);
     put(s,row,prev,'C',con,true);
     put(s,row,prev,'D',$('med').value,true);
     put(s,row,prev,'E',n*$('mov').value);
+    put(s,row,prev,'G',$('est').value,true);
+    if(borrar) for(const k of 'ABCDEG'){const c=row.c[k];if(c){c.replaceChildren();c.removeAttribute('t')}}
+    let aviso=num>1023?' Ojo: has pasado la fila 1023 y ya no suma en los resúmenes.':'';
     const out=x=>new XMLSerializer().serializeToString(x);
     f.z.file(s.p,out(s.doc));
     let calc=all(s.wb,'calcPr')[0];
     if(calc){calc.setAttribute('fullCalcOnLoad','1');f.z.file('xl/workbook.xml',out(s.wb))}
     const body=await f.z.generateAsync({type:'blob',compression:'DEFLATE'});
-    await dbx('upload',{path:path(),mode:{'.tag':'update',update:f.rev},strict_conflict:true},body);
-    const ends=all(s.doc,'f').flatMap(x=>[...x.textContent.matchAll(/\$B\$\d+:\$B\$(\d+)/g)].map(m=>+m[1]));
-    say(`Guardado en la fila ${num}.`+(num>Math.max(...ends)?' Ojo: esa fila queda fuera de los resúmenes mensuales; amplía el rango del mes.':''));
-    $('imp').value=$('con').value='';
+    if((await current()).cur.rev!==f.cur.rev) throw Error('El Excel ha cambiado mientras guardaba. Vuelve a pulsar Guardar');
+    const nuevoArchivo=(await (await dbx('upload',{path:'/'+stamp(),mode:'add',autorename:false},body)).json()).name;
+    try{
+      const {vers}=await current();
+      const olds=new Set([f.cur.path_lower,...vers.filter(x=>x.name<nuevoArchivo).map(x=>x.path_lower)]);
+      for(const from of olds) await rpc('move_v2',{from_path:from,to_path:'/Antiguos/'+from.split('/').pop(),autorename:true});
+    }catch(e){aviso+=' No he podido mover la versión anterior a Antiguos.'}
+    const hecho=`Guardado en ${nuevoArchivo}, fila ${num}.`+aviso;
+    $('imp').value=$('con').value='';$('est').value='';
+    await lists();say(hecho);
   }catch(e){say(e.message)}
   $('guardar').disabled=false;
 };
+
+$('guardar').onclick=()=>guardar(false);
+$('descartar').onclick=()=>{guardar(true)};
+$('nuevo').onclick=()=>{modo(null);$('imp').value=$('con').value='';say('')};
 
 function start(){
   $('login').hidden=true;$('app').hidden=false;
@@ -163,7 +232,8 @@ const now=new Date();
 $('fecha').value=new Date(now-now.getTimezoneOffset()*6e4).toISOString().slice(0,10);
 $('file').value=store.get('file')||'Prueba.xlsx';
 $('file').onchange=()=>{store.set('file',$('file').value);lists()};
-$('hoja').onchange=$('fecha').onchange=lists;
+$('hoja').onchange=lists;
+$('fecha').onchange=()=>{if(!edit) lists()};
 if(store.get('rt')) start();
 </script>
 </body>
