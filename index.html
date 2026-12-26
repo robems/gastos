@@ -19,6 +19,7 @@ button{background:var(--ac);color:#fff;border:0;margin-top:18px;font-weight:600}
 #msg{position:sticky;bottom:0;background:var(--bg);padding:14px 0}
 h2{font-size:18px;margin-top:28px}
 summary{margin-top:28px;font-weight:600}
+input[type=checkbox]{width:auto;margin-right:8px}
 #tabla h3{font-size:16px}#tabla p{display:flex;justify-content:space-between;margin:6px 0;font-variant-numeric:tabular-nums}
 a{color:var(--ac)}
 </style>
@@ -39,11 +40,23 @@ a{color:var(--ac)}
   <label for="con">Concepto</label><input id="con" list="cons" autocapitalize="characters"><datalist id="cons"></datalist>
   <label for="med">Medio</label><select id="med"></select>
   <label for="fecha">Fecha</label><input id="fecha" type="date">
+  <div id="lk" hidden><label><input type="checkbox" id="tambien"> Contar también en la deuda</label><select id="rep" aria-label="Reparto"><option value="2">A medias</option><option value="1">100 % para quien no paga</option></select></div>
   <button id="guardar">Guardar en el Excel</button>
   <button id="descartar" hidden>Descartar esta previsión</button>
   <button id="nuevo" hidden>Cancelar y apuntar uno nuevo</button>
   <h2>Previsiones pendientes</h2><div id="pend"></div>
   <details id="saldos"><summary>Consultar saldos</summary><div id="tabla"></div></details>
+  <details id="deuda"><summary>Deuda</summary>
+    <p id="pdte"></p>
+    <label for="dq">Quién paga</label><select id="dq"><option value="1">Pago yo</option><option value="-1">Paga Helena</option></select>
+    <label for="di">Importe (€)</label><input id="di" inputmode="decimal" placeholder="0,00">
+    <label for="dc">Concepto</label><input id="dc">
+    <label for="dr">Reparto</label><select id="dr"><option value="2">A medias</option><option value="1">100 % para quien no paga</option></select>
+    <label for="df">Fecha</label><input id="df" type="date">
+    <p id="efecto"></p>
+    <button id="dg">Guardar en la deuda</button>
+    <button id="dd">Registrar como devolución puntual mía</button>
+  </details>
   <label for="file">Archivo inicial (solo para la primera versión)</label><input id="file">
 </div>
 <div id="msg" role="status"></div>
@@ -111,7 +124,7 @@ async function load(){
   const ss=z.file('xl/sharedStrings.xml')?all(await xml(z,'xl/sharedStrings.xml'),'si').map(s=>all(s,'t').map(t=>t.textContent).join('')):[];
   return {z,ss,cur};
 }
-async function sheet({z,ss},name){
+async function hojaXml({z,ss},name){
   const wb=await xml(z,'xl/workbook.xml'),rels=await xml(z,'xl/_rels/workbook.xml.rels');
   const s=all(wb,'sheet').find(s=>s.getAttribute('name')===name);
   if(!s) throw Error('No existe la pestaña '+name);
@@ -120,10 +133,14 @@ async function sheet({z,ss},name){
   const doc=await xml(z,p);
   const val=c=>{if(!c)return '';if(c.getAttribute('t')==='inlineStr')return c.textContent;const v=all(c,'v')[0];if(!v)return all(c,'f').length?'=':'';return c.getAttribute('t')==='s'?ss[+v.textContent]:v.textContent};
   const rows=all(doc,'row').map(el=>{const c={};all(el,'c').forEach(x=>c[x.getAttribute('r').replace(/\d/g,'')]=x);return{el,n:+el.getAttribute('r'),c}});
+  return {doc,p,rows,val,wb};
+}
+async function sheet(f,name){
+  const h=await hojaXml(f,name),{rows,val}=h;
   const head=rows.find(r=>val(r.c.A)==='FECHA');
   if(!head) throw Error('No encuentro la cabecera FECHA');
   const data=rows.filter(r=>r.n>head.n&&val(r.c.E)!=='');
-  return {doc,p,rows,head,data,val,wb};
+  return {...h,head,data};
 }
 
 function modo(e){
@@ -141,7 +158,7 @@ function pendientes(s,hoja){
       $('imp').value=String(Math.abs(imp)).replace('.',',');$('mov').value=imp<0?'-1':'1';
       $('tipo').value=v('B');$('con').value=v('C');$('med').value=v('D')||$('med').value;
       $('est').value='';$('fecha').value=new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
-      scrollTo(0,0);say('Revisa importe, fecha y medio, y pulsa Confirmar');
+      enlace();scrollTo(0,0);say('Revisa importe, fecha y medio, y pulsa Confirmar');
     };
     return b;
   }));
@@ -174,10 +191,102 @@ function put(s,row,prev,col,value,text){
   const style=(prev&&prev.c[col]||row.c[col])?.getAttribute('s');
   if(style) c.setAttribute('s',style);
   const v=d.createElementNS(ns,text?'t':'v');v.textContent=value;
-  if(text){c.setAttribute('t','inlineStr');const is=d.createElementNS(ns,'is');is.appendChild(v);c.appendChild(is)}else c.appendChild(v);
+  if(text==='f'){const fx=d.createElementNS(ns,'f');fx.textContent=value;c.appendChild(fx)}
+  else if(text){c.setAttribute('t','inlineStr');const is=d.createElementNS(ns,'is');is.appendChild(v);c.appendChild(is)}else c.appendChild(v);
   if(row.c[col]) row.el.replaceChild(c,row.c[col]);
   else row.el.insertBefore(c,[...row.el.children].find(x=>{const l=x.getAttribute('r').replace(/\d/g,'');return l.length>1||l>col})||null);
   row.c[col]=c;
+}
+
+// Sube una versión nueva y archiva las anteriores
+async function subir(f,wb){
+  let aviso='';
+  const calc=all(wb,'calcPr')[0];
+  if(calc){calc.setAttribute('fullCalcOnLoad','1');f.z.file('xl/workbook.xml',new XMLSerializer().serializeToString(wb))}
+  const body=await f.z.generateAsync({type:'blob',compression:'DEFLATE'});
+  if((await current()).cur.rev!==f.cur.rev) throw Error('El Excel ha cambiado mientras guardaba. Vuelve a pulsar Guardar');
+  const nombre=(await (await dbx('upload',{path:'/'+stamp(),mode:'add',autorename:false},body)).json()).name;
+  try{
+    const {vers}=await current();
+    const olds=new Set([f.cur.path_lower,...vers.filter(x=>x.name<nombre).map(x=>x.path_lower)]);
+    for(const from of olds) await rpc('move_v2',{from_path:from,to_path:'/Antiguos/'+from.split('/').pop(),autorename:true});
+  }catch(e){aviso=' No he podido mover la versión anterior a Antiguos.'}
+  return {nombre,aviso};
+}
+
+// ---- Deuda ----
+const DEUDA='DEUDA CON HELENA',DEVOL='DEVOLUCIÓN MENSUAL DEUDA';
+const serial=f=>Date.parse(f)/86400000+25569;
+// Si la celda era el origen de una fórmula compartida, da fórmula propia a las demás
+function soltar(h,cell){
+  const fx=cell&&all(cell,'f')[0];
+  if(!fx||!fx.hasAttribute('ref')) return;
+  const si=fx.getAttribute('si'),base=+cell.getAttribute('r').replace(/\D/g,'');
+  all(h.doc,'f').filter(x=>x!==fx&&x.getAttribute('t')==='shared'&&x.getAttribute('si')===si).forEach(x=>{
+    const d=+x.parentNode.getAttribute('r').replace(/\D/g,'')-base;
+    x.textContent=fx.textContent.replace(/(\$?[A-Z]+)(\d+)/g,(m,c,r)=>c+(+r+d));
+    x.removeAttribute('t');x.removeAttribute('si');
+  });
+}
+async function apuntarDeuda(f,fecha,con,e,parte){
+  const h=await hojaXml(f,DEUDA);
+  const usadas=h.rows.filter(r=>r.n>1&&(h.val(r.c.D)!==''||h.val(r.c.E)!==''));
+  const prev=usadas.at(-1),num=prev.n+1,row=h.rows.find(r=>r.n===num);
+  if(!row||!row.c.B) throw Error('No quedan filas preparadas en la pestaña de la deuda');
+  soltar(h,row.c.F);
+  put(h,row,prev,'C',serial(fecha));
+  put(h,row,prev,'D',con,true);
+  put(h,row,prev,'E',Math.round(e*100)/100);
+  put(h,row,prev,'F',parte===2?`E${num}/2`:`E${num}`,'f');
+  f.z.file(h.p,new XMLSerializer().serializeToString(h.doc));
+  const quedan=h.rows.filter(r=>r.n>num&&r.c.B).length;
+  return quedan<50?` Quedan ${quedan} filas en la pestaña de la deuda.`:'';
+}
+async function apuntarDevolucion(f,fecha,imp){
+  const h=await hojaXml(f,DEVOL);
+  const row=h.rows.find(r=>r.n>1&&h.val(r.c.B)===''&&r.c.C);
+  if(!row) throw Error('No quedan filas en la pestaña de devoluciones');
+  const prev=h.rows.find(r=>r.n===row.n-1);
+  soltar(h,row.c.C);
+  put(h,row,prev,'B',serial(fecha));
+  put(h,row,prev,'C',imp);
+  f.z.file(h.p,new XMLSerializer().serializeToString(h.doc));
+}
+// Deuda pendiente = B2 menos la suma de la columna F
+function pendiente(h){
+  return -h.rows.filter(r=>r.n>1).reduce((t,r)=>{
+    const fx=r.c.F&&all(r.c.F,'f')[0]?.textContent,e=+h.val(r.c.E)||0;
+    return t+(/^E\d+\/2$/.test(fx)?e/2:/^E\d+$/.test(fx)?e:+h.val(r.c.F)||0);
+  },0);
+}
+async function verDeuda(){
+  if(!$('deuda').open) return;
+  $('pdte').textContent='Calculando…';
+  try{$('pdte').textContent='Deuda pendiente: '+eur(pendiente(await hojaXml(await load(),DEUDA)))}
+  catch(e){$('pdte').textContent=e.message}
+}
+const leer=()=>parseFloat($('di').value.replace(',','.'));
+function efecto(){
+  const n=leer(),d=n/+$('dr').value;
+  $('efecto').textContent=n>0?`${$('dq').value==='1'?'Pagas tú':'Paga Helena'} ${eur(n)}: la deuda ${$('dq').value==='1'?'baja':'sube'} ${eur(d)}`:'';
+}
+async function guardarDeuda(devol){
+  const n=leer(),fecha=$('df').value,con=$('dc').value.trim()||(devol?'Devolución deuda':'');
+  if(!(n>0)||!con||!fecha){say('Pon importe, concepto y fecha');return}
+  if(devol&&!confirm(`¿Registrar una devolución tuya de ${eur(n)}? Se resta entera de la deuda.`)) return;
+  $('dg').disabled=$('dd').disabled=true;say('Guardando…');
+  try{
+    const f=await load(),wb=await xml(f.z,'xl/workbook.xml');
+    let aviso=await apuntarDeuda(f,fecha,con,devol?n:n*+$('dq').value,devol?1:+$('dr').value);
+    if(devol) await apuntarDevolucion(f,fecha,n);
+    const sub=await subir(f,wb);
+    $('di').value=$('dc').value='';efecto();
+    await verDeuda();say(`Deuda guardada en ${sub.nombre}.`+aviso+sub.aviso);
+  }catch(e){say(e.message)}
+  $('dg').disabled=$('dd').disabled=false;
+}
+function enlace(){
+  $('lk').hidden=!($('hoja').value==='COMUNES'&&['ROBERTO','HELENA'].includes($('med').value)&&!$('est').value);
 }
 
 async function guardar(borrar){
@@ -217,18 +326,13 @@ async function guardar(borrar){
     if(borrar) vaciar(row);
     let aviso=num>1023?' Ojo: has pasado la fila 1023 y ya no suma en los resúmenes.':'';
     f.z.file(s.p,out(s.doc));
-    let calc=all(s.wb,'calcPr')[0];
-    if(calc){calc.setAttribute('fullCalcOnLoad','1');f.z.file('xl/workbook.xml',out(s.wb))}
-    const body=await f.z.generateAsync({type:'blob',compression:'DEFLATE'});
-    if((await current()).cur.rev!==f.cur.rev) throw Error('El Excel ha cambiado mientras guardaba. Vuelve a pulsar Guardar');
-    const nuevoArchivo=(await (await dbx('upload',{path:'/'+stamp(),mode:'add',autorename:false},body)).json()).name;
-    try{
-      const {vers}=await current();
-      const olds=new Set([f.cur.path_lower,...vers.filter(x=>x.name<nuevoArchivo).map(x=>x.path_lower)]);
-      for(const from of olds) await rpc('move_v2',{from_path:from,to_path:'/Antiguos/'+from.split('/').pop(),autorename:true});
-    }catch(e){aviso+=' No he podido mover la versión anterior a Antiguos.'}
+    if(!borrar&&!$('lk').hidden&&$('tambien').checked){
+      const e=($('med').value==='ROBERTO'?1:-1)*n*-$('mov').value;
+      aviso+=await apuntarDeuda(f,fecha,con,e,+$('rep').value);
+    }
+    const sub=await subir(f,s.wb),nuevoArchivo=sub.nombre;aviso+=sub.aviso;
     const hecho=`Guardado en ${nuevoArchivo}, fila ${num}.`+aviso;
-    $('imp').value=$('con').value='';$('est').value='';
+    $('imp').value=$('con').value='';$('est').value='';$('tambien').checked=false;
     await lists();say(hecho);
   }catch(e){say(e.message)}
   $('guardar').disabled=false;
@@ -276,6 +380,12 @@ $('saldos').ontoggle=async()=>{
   }catch(e){$('tabla').textContent=e.message}
 };
 
+$('dg').onclick=()=>guardarDeuda(false);
+$('dd').onclick=()=>guardarDeuda(true);
+$('deuda').ontoggle=verDeuda;
+$('di').oninput=$('dq').onchange=$('dr').onchange=efecto;
+$('med').onchange=$('est').onchange=enlace;
+
 function start(){
   $('login').hidden=true;$('app').hidden=false;
   lists();
@@ -284,7 +394,8 @@ const now=new Date();
 $('fecha').value=new Date(now-now.getTimezoneOffset()*6e4).toISOString().slice(0,10);
 $('file').value=store.get('file')||'Prueba.xlsx';
 $('file').onchange=()=>{store.set('file',$('file').value);lists()};
-$('hoja').onchange=lists;
+$('hoja').onchange=()=>{lists();enlace()};
+$('df').value=$('fecha').value;
 $('fecha').onchange=()=>{if(!edit) lists()};
 if(store.get('rt')) start();
 </script>
